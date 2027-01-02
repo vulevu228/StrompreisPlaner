@@ -4,6 +4,8 @@ DE-LU) and the renewable-share forecast from the energy-charts.info API
 (Fraunhofer ISE; prices from Bundesnetzagentur | SMARD.de, CC BY 4.0).
 When energy-charts is down, German prices come straight from the SMARD API
 (same numbers); the green share and the Europe map then keep their old data.
+When SMARD has nothing new either (it paused over New Year 2027), the stored
+prices are used. The run only fails when the website has no prices for today.
 
 Writes:
   data/prices_15min.csv    growing price history (unix_seconds, eur_mwh)
@@ -22,7 +24,7 @@ import json
 import statistics
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -36,6 +38,8 @@ HISTORY_CSV = ROOT / "data" / "prices_15min.csv"
 LATEST_JSON = ROOT / "docs" / "data" / "latest.json"
 FIRST_RUN_DAYS = 60     # history pulled on the very first run
 CONTEXT_DAYS = 30       # days of history shipped to the website
+FULL_DAY = 80           # slots that make a day complete (normally 96; 92 or 100 when the clocks change)
+TOMORROW_DUE = dtime(13, 30)  # German time; tomorrow's prices are published around 12:45
 
 
 api_down = False  # set when energy-charts failed this run, so later calls don't wait on it again
@@ -58,16 +62,37 @@ def get(endpoint: str, tries: int = 5, **params) -> dict:
             time.sleep(wait)
 
 
-def fetch_prices(start: date, end: date) -> tuple[dict[int, float], str]:
-    """Prices from start (inclusive) to end (exclusive), as {unix_seconds: EUR/MWh}, plus the source used."""
+def missing_days(prices: dict[int, float], now: datetime) -> list[date]:
+    """Days whose prices should be out by now but are not complete: today, and tomorrow from 13:30 German time."""
+    today = now.astimezone(BERLIN).date()
+    due = [today] + ([today + timedelta(days=1)] if now.astimezone(BERLIN).time() >= TOMORROW_DUE else [])
+    counts: dict[date, int] = {}
+    for ts in prices:
+        d = local_day(ts)
+        counts[d] = counts.get(d, 0) + 1
+    return [d for d in due if counts.get(d, 0) < FULL_DAY]
+
+
+def fetch_prices(start: date, end: date, history: dict[int, float], now: datetime) -> tuple[dict[int, float], str | None]:
+    """Prices from start (inclusive) to end (exclusive), as {unix_seconds: EUR/MWh}, plus the source used.
+    SMARD is asked when energy-charts is down or has a gap. ({}, None) when neither has anything: never raises for an outage."""
     global api_down
+    fresh, source = {}, None
     try:
         j = get("price", tries=3, bzn="DE-LU", start=start.isoformat(), end=end.isoformat())
-        return {int(t): float(p) for t, p in zip(j["unix_seconds"], j["price"]) if p is not None}, "energy-charts"
-    except (requests.RequestException, ValueError) as exc:
+        fresh = {int(t): float(p) for t, p in zip(j["unix_seconds"], j["price"]) if p is not None}
+        source = "energy-charts" if fresh else None
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         api_down = True
         print(f"energy-charts unavailable ({exc}), using SMARD", file=sys.stderr)
-        return fetch_prices_smard(start, end), "smard"
+    if source is None or missing_days({**history, **fresh}, now):
+        try:
+            smard = fetch_prices_smard(start, end)
+            if set(smard) - set(fresh):
+                fresh, source = {**smard, **fresh}, source or "smard"
+        except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            print(f"SMARD unavailable ({exc})", file=sys.stderr)
+    return fresh, source
 
 
 def fetch_prices_smard(start: date, end: date) -> dict[int, float]:
@@ -123,7 +148,7 @@ def daily_summary(prices: dict[int, float], days: list[date]) -> list[dict]:
     out = []
     for d in days:
         slots = sorted(by_day.get(d, []))
-        if len(slots) < 80:  # incomplete day (a DST day has 92 or 100 slots)
+        if len(slots) < FULL_DAY:  # incomplete day (a DST day has 92 or 100 slots)
             continue
         hourly: dict[int, list[float]] = {}
         for ts, p in slots:
@@ -148,6 +173,8 @@ EUROPE_ZONES = {
 }
 EUROPE_JSON = ROOT / "docs" / "data" / "europe.json"
 EUROPE_PAUSE = 12  # seconds between calls; the API allows only a few per minute
+EUROPE_MAX_FAILS = 2    # zones failing in a row = the API is down or limits us: stop asking (1 Jan 2027: 70-minute run)
+EUROPE_BUDGET = 600     # seconds for all zones together
 
 
 def hourly_by_day(prices: dict[int, float], days: list[date]) -> dict[str, list]:
@@ -181,13 +208,21 @@ def update_europe(today: date) -> None:
     except (FileNotFoundError, ValueError, KeyError):
         old = None
     zones = {}
+    fails, began = 0, time.monotonic()
     for i, (zone, countries) in enumerate(EUROPE_ZONES.items()):
-        if i:
-            time.sleep(EUROPE_PAUSE)
-        try:
-            j = get("price", bzn=zone, start=today.isoformat(), end=(today + timedelta(days=2)).isoformat())
-        except requests.RequestException as exc:
-            print(f"  {zone}: skipped ({exc})", file=sys.stderr)
+        j = None
+        if fails < EUROPE_MAX_FAILS and time.monotonic() - began < EUROPE_BUDGET:
+            if i:
+                time.sleep(EUROPE_PAUSE)
+            try:
+                j = get("price", tries=3, bzn=zone, start=today.isoformat(), end=(today + timedelta(days=2)).isoformat())
+                fails = 0
+            except (requests.RequestException, ValueError) as exc:
+                fails += 1
+                print(f"  {zone}: skipped ({exc})", file=sys.stderr)
+                if fails == EUROPE_MAX_FAILS:
+                    print("  energy-charts is not answering, the other zones keep their old data", file=sys.stderr)
+        if j is None:
             # keep what we had for this zone rather than dropping it from the map
             if old and zone in old.get("zones", {}):
                 kept = {d: v for d, v in old["zones"][zone]["hourly"].items() if d in {x.isoformat() for x in days}}
@@ -223,14 +258,23 @@ def main() -> None:
 
 
 def update_germany() -> None:
-    today = datetime.now(BERLIN).date()
+    now = datetime.now(BERLIN)
+    today = now.date()
     history = load_history()
 
     # Re-fetch from the last stored day (it may have been partial) through tomorrow
     start = local_day(max(history)) if history else today - timedelta(days=FIRST_RUN_DAYS)
-    fresh, source = fetch_prices(start, today + timedelta(days=2))
+    fresh, source = fetch_prices(start, today + timedelta(days=2), history, now)
     history.update(fresh)
-    save_history(history)
+    if fresh:
+        save_history(history)
+    missing = missing_days(history, now)
+    if today in missing:
+        sys.exit("::error::no prices for today: both sources failed and none are stored")
+    if missing:
+        print("::warning::tomorrow's prices are not available from either source yet, the next run tries again")
+    elif not fresh:
+        print("::warning::both sources failed, but the stored prices are complete")
     print(f"prices: {len(fresh)} slots fetched from {start} via {source}, history now {len(history)} slots")
 
     try:
@@ -249,26 +293,26 @@ def update_germany() -> None:
     tomorrow_slots = sum(1 for s in slots if local_day(s[0]) == tomorrow)
     context_days = [today - timedelta(days=i) for i in range(CONTEXT_DAYS, 0, -1)]
 
+    try:
+        old = json.loads(LATEST_JSON.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        old = {}
     latest = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "timezone": "Europe/Berlin",
         "unit": "EUR/MWh",
         "slot_minutes": 15,
-        "tomorrow_available": tomorrow_slots >= 80,
+        "tomorrow_available": tomorrow_slots >= FULL_DAY,
         "columns": ["unix_seconds", "eur_mwh", "renewable_share_pct", "signal"],
         "slots": slots,
         "history": daily_summary(history, context_days),
-        "source": "Bundesnetzagentur | SMARD.de" + (" via energy-charts.info (Fraunhofer ISE)" if source == "energy-charts"
+        "source": old["source"] if source is None and "source" in old else "Bundesnetzagentur | SMARD.de" + (" via energy-charts.info (Fraunhofer ISE)" if source == "energy-charts"
                                                      else "") + ", CC BY 4.0",
     }
     # Only rewrite when the data changed, so runs without news don't create commits
-    try:
-        old = json.loads(LATEST_JSON.read_text(encoding="utf-8"))
-        if {k: v for k, v in old.items() if k != "generated"} == {k: v for k, v in latest.items() if k != "generated"}:
-            print("latest.json unchanged")
-            return
-    except (FileNotFoundError, ValueError):
-        pass
+    if {k: v for k, v in old.items() if k != "generated"} == {k: v for k, v in latest.items() if k != "generated"}:
+        print("latest.json unchanged")
+        return
     LATEST_JSON.parent.mkdir(parents=True, exist_ok=True)
     LATEST_JSON.write_text(json.dumps(latest, separators=(",", ":")), encoding="utf-8")
     print(f"latest.json: {len(slots)} slots from today, tomorrow available: {latest['tomorrow_available']}, "
